@@ -1,0 +1,199 @@
+name: 🌩️ Distributed Relampo Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELAMPO_RELEASE_PUBLIC_KEY: FCJilB3d1IwW463JL7l4OIKm7KisfLwT5K/OCUJa9v4=
+
+jobs:
+  prepare-context:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.context.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify cloud publication access before load
+        run: |
+          BRANCH=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --jq '.protected')" != false ]; then
+            echo '::error::Cloud report indexes require direct writes to the default branch. Branch protection blocks this publication mode.'
+            exit 1
+          fi
+          HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq '.object.sha')
+          TAG="relampo-report-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          TAG_CREATED=false
+          RELEASE_ID=''
+          cleanup() {
+            if [ -n "$RELEASE_ID" ]; then gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"; fi
+            if [ "$TAG_CREATED" = true ]; then gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"; fi
+          }
+          trap cleanup EXIT
+          # Tag creation verifies contents:write without racing default-branch updates.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$HEAD_SHA" >/dev/null
+          TAG_CREATED=true
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
+          TAG_CREATED=false
+          RELEASE_ID=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f target_commitish="$BRANCH" -f name="Relampo publication preflight $GITHUB_RUN_ID" -F draft=true -F prerelease=true -f make_latest=false --jq '.id')
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          RELEASE_ID=''
+
+      - name: Capture immutable execution context
+        id: context
+        env:
+          RELAMPO_REPOSITORY: ${{ github.repository }}
+          RELAMPO_RUN_ID: ${{ github.run_id }}
+          RELAMPO_RUN_ATTEMPT: ${{ github.run_attempt }}
+          RELAMPO_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY_CONTEXT'
+          import hashlib, json, os, pathlib, re, urllib.request
+          path = pathlib.Path('.relampo/report-context.json')
+          context = json.loads(path.read_text())
+          version = context['version']
+          worker_version = version
+          if worker_version == 'dev' and not (pathlib.Path(context['scenario']).parent / 'relampo-worker').is_file():
+              worker_version = urllib.request.urlopen('https://d1esekpdu3hjut.cloudfront.net/develop/relampo/latest.txt').read().decode().strip()
+          if version == 'dev' and not pathlib.Path('.relampo/bin/relampo').is_file():
+              version = worker_version
+          if any(value != 'dev' and not re.fullmatch(r'(?:v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|develop-\d{4}\.\d{2}\.\d{2}\.\d+)', value) for value in (version, worker_version)):
+              raise ValueError('invalid generator version')
+          context.update(repository=os.environ['RELAMPO_REPOSITORY'], run_id=int(os.environ['RELAMPO_RUN_ID']), attempt=int(os.environ['RELAMPO_RUN_ATTEMPT']), source_sha=os.environ['RELAMPO_SOURCE_SHA'], version=version)
+          if hashlib.sha256(pathlib.Path(context['scenario']).read_bytes()).hexdigest() != context['scenario_sha256']:
+              raise ValueError('scenario digest mismatch')
+          path.write_text(json.dumps(context))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('version=' + worker_version.removeprefix('v') + '\n')
+          PY_CONTEXT
+      - name: Upload execution context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relampo-context-attempt-${{ github.run_attempt }}
+          path: .relampo/report-context.json
+          include-hidden-files: true
+          retention-days: ${{ vars.RELAMPO_EVIDENCE_RETENTION_DAYS || 7 }}
+
+  run-nodes:
+    needs: prepare-context
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [1, 2]
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install relampo-worker
+        run: |
+          verify_release_archive() {
+            archive_url="$1"
+            archive_path="$2"
+            public_key="${RELAMPO_RELEASE_PUBLIC_KEY:-}"; [ -n "$public_key" ] || public_key='FCJilB3d1IwW463JL7l4OIKm7KisfLwT5K/OCUJa9v4='
+            if [ -z "$public_key" ]; then
+              echo "Error: trusted release signing public key is not configured." >&2
+              return 1
+            fi
+            openssl_cmd=""
+            for candidate in "${RELAMPO_OPENSSL:-openssl}" /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+              if "$candidate" pkeyutl -help 2>&1 | grep -q -- '-rawin'; then openssl_cmd="$candidate"; break; fi
+            done
+            if [ -z "$openssl_cmd" ]; then
+              echo "Error: OpenSSL with Ed25519 verification is required. Set RELAMPO_OPENSSL to a compatible executable." >&2
+              return 1
+            fi
+            verify_dir="$(mktemp -d)"
+            # The prefix is the standard Ed25519 SubjectPublicKeyInfo DER header.
+            { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; printf '%s' "$public_key" | base64 -d; } > "$verify_dir/public.der"
+            curl -fsSL --max-filesize 1048576 "${archive_url%/*}/checksums.txt" -o "$verify_dir/checksums.txt" || { rm -rf "$verify_dir"; return 1; }
+            curl -fsSL --max-filesize 1024 "${archive_url%/*}/checksums.txt.sig" -o "$verify_dir/checksums.txt.sig" || { rm -rf "$verify_dir"; return 1; }
+            if ! "$openssl_cmd" pkeyutl -verify -pubin -keyform DER -inkey "$verify_dir/public.der" -rawin -in "$verify_dir/checksums.txt" -sigfile "$verify_dir/checksums.txt.sig"; then
+              rm -rf "$verify_dir"
+              return 1
+            fi
+            expected="$(awk -v name="${archive_url##*/}" '$2 == name || $2 == "*" name {print $1}' "$verify_dir/checksums.txt")"
+            if command -v sha256sum >/dev/null 2>&1; then actual="$(sha256sum "$archive_path" | cut -d ' ' -f 1)"
+            else actual="$(shasum -a 256 "$archive_path" | cut -d ' ' -f 1)"; fi
+            rm -rf "$verify_dir"
+            [ -n "$expected" ] && [ "$actual" = "$expected" ] || { echo "Error: release archive checksum mismatch." >&2; return 1; }
+          }
+          mkdir -p "$HOME/.local/bin"
+          SCENARIO_PATH='scenarios/Flujo de compras testingyes.yaml'
+          WORKER_OVERRIDE="$(dirname "$SCENARIO_PATH")/relampo-worker"
+          if [ -f "$WORKER_OVERRIDE" ]; then
+            (cd "$(dirname "$WORKER_OVERRIDE")" && sha256sum -c relampo-worker.sha256)
+            install -m 0755 "$WORKER_OVERRIDE" "$HOME/.local/bin/relampo-worker"
+          else
+            RELAMPO_VERSION="${{ needs.prepare-context.outputs.version }}"
+            WORKER_URL="https://d1esekpdu3hjut.cloudfront.net/develop/relampo/v${RELAMPO_VERSION}/relampo-worker_${RELAMPO_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL "$WORKER_URL" -o /tmp/relampo-worker.tar.gz
+            verify_release_archive "$WORKER_URL" /tmp/relampo-worker.tar.gz
+            tar -xzf /tmp/relampo-worker.tar.gz -C /tmp
+            install -m 0755 /tmp/relampo-worker "$HOME/.local/bin/relampo-worker"
+          fi
+          "$HOME/.local/bin/relampo-worker" --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run worker node
+        env:
+          RELAMPO_NODE: ${{ matrix.node }}
+          PULSE_PPROF: ${{ vars.PULSE_PPROF || '0' }}
+          PULSE_GOROUTINES: ${{ vars.PULSE_GOROUTINES || '0' }}
+          TZ: 'UTC'
+          RELAMPO_RUN_AUTHORIZATION: 'eyJhbGciOiJQUzI1NiIsImtpZCI6InJlbGFtcG8tZGV2LWxpY2Vuc2luZy0yMDI2LTExIiwidHlwIjoiSldUIn0.eyJ0eXAiOiJyZWxhbXBvX3J1bl9hdXRob3JpemF0aW9uIiwicnVuX2lkIjoicnVuXzYxOGY2MzlhYjA0MTQ4MTMiLCJvcmdfaWQiOiJvcmdfNzllNWQ0NTc4NmJhMzI3YiIsImFjdGl2YXRpb25faWQiOiJhY3RfMDU1NmY0ZDY0MzIzODM4MCIsInNjZW5hcmlvX3NoYTI1NiI6Ijk0Mzg2YmNmNmRkYjcwNjUzMTAyZTU5ZDVlZmNjYjBkNzZiZjAwZTg3MmI3ZTViMDc0NTBmMTIxNzBlYjgzZjIiLCJncmFudGVkX3Z1cyI6MiwiZ3JhbnRlZF9kdXJhdGlvbl9zZWNvbmRzIjoxMjAsImdyYW50ZWRfbm9kZXMiOjIsImV4cCI6MTc5NjY4Mzg1MSwia2lkIjoicmVsYW1wby1kZXYtbGljZW5zaW5nLTIwMjYtMTEifQ.T2Sbm8-wRT8qK6iug4mBrxtPmshxWZg3HqYPyglBi7Xu8iXJe53d1yAEYTNJW0k5qVJgH2kuEku0qBFXzANvgZN3rkziMD96H3z7hSpcD-pHU_x5qP-Tp6fDYq0uzAWoDM-7T57X67I1FY6CEFFnbNu2uyDKuYhEOKuZx5lfEDsOxMvdQJm1w3P8cue9vpvp9F-j7J7ZYUWHp6z1aHmPuy31u4TPZSLNcOWxS26IVW6PZeLs8gJgm3q68U3uRQMIbL2mAgTjqxuAf-txW3WOfv2dLs5IBktpIDttYkwiFR8n6ORBXVrXX22nN5lFRZ1PVTo3gfd-uiVjptIDaxF4eQ'
+          RELAMPO_WORKER_LOG_MODE: table
+          RELAMPO_WORKER_SNAPSHOT_SECONDS: '0'
+          RELAMPO_WORKER_PROGRESS_SECONDS: '5'
+        run: |
+          echo "Starting node $RELAMPO_NODE of 2"
+          SCENARIO_PATH='scenarios/Flujo de compras testingyes.yaml'
+          SCENARIO_DIR="$(dirname "$SCENARIO_PATH")"
+          SCENARIO_FILE="$(basename "$SCENARIO_PATH")"
+          VUS_ARGS=()
+          if [ -n "2" ]; then
+            VUS_ARGS=(--vus 2)
+          fi
+          mkdir -p results
+          WORKER_STATUS=0
+          (
+            cd "$SCENARIO_DIR"
+            mkdir -p results
+            set +e
+            set -o pipefail
+            relampo-worker --yaml "$SCENARIO_FILE" --node "$RELAMPO_NODE" --total 2 "${VUS_ARGS[@]}" 2>&1 | tee "results/node-$RELAMPO_NODE.worker.log"
+            PIPE_STATUS=("${PIPESTATUS[@]}")
+            WORKER_STATUS=${PIPE_STATUS[0]}
+            if [ "$WORKER_STATUS" -eq 0 ] && [ "${PIPE_STATUS[1]}" -ne 0 ]; then
+              WORKER_STATUS=${PIPE_STATUS[1]}
+            fi
+            set -e
+            printf 'worker_status=%s\n' "$WORKER_STATUS" > "results/node-$RELAMPO_NODE.status.txt"
+            if [ "$WORKER_STATUS" -ne 0 ] && [ ! -s "results/node-$RELAMPO_NODE.failure.txt" ]; then
+              printf 'worker run failed\n' > "results/node-$RELAMPO_NODE.failure.txt"
+            fi
+            if ! compgen -G "results/*node-$RELAMPO_NODE.progress.json" > /dev/null; then
+              echo "::warning::Worker did not emit progress snapshots. Update relampo-worker."
+            fi
+            exit "$WORKER_STATUS"
+          ) || WORKER_STATUS=$?
+          if [ "$SCENARIO_DIR" != "." ] && [ -d "$SCENARIO_DIR/results" ]; then
+            cp -R "$SCENARIO_DIR/results"/. results/
+          fi
+          printf 'worker_status=%s\n' "$WORKER_STATUS" > "results/node-$RELAMPO_NODE.status.txt"
+          exit "$WORKER_STATUS"
+
+      - name: Upload logs/artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pulse-results-node-${{ matrix.node }}-attempt-${{ github.run_attempt }}
+          path: results/
+          retention-days: ${{ vars.RELAMPO_EVIDENCE_RETENTION_DAYS || 7 }}

@@ -1,0 +1,27 @@
+{
+  "repository": "violenahera/relampoDeVio",
+  "run_id": 0,
+  "attempt": 0,
+  "nodes": 2,
+  "vus": 2,
+  "scenario": "scenarios/Flujo de compras testingyes.yaml",
+  "scenario_sha256": "94386bcf6ddb70653102e59d5efccb0d76bf00e872b7e5b07450f12170eb83f2",
+  "source_sha": "",
+  "version": "develop-2026.12.06.2",
+  "language": "en",
+  "timezone": "UTC",
+  "duration": "",
+  "formats": {
+    "html": "reporte.html"
+  },
+  "license": {
+    "license_activation_id": "act_0556f4d643238380",
+    "license_authorized_duration": "1h0m0s",
+    "license_authorized_nodes": "unlimited",
+    "license_authorized_vus": "1000",
+    "license_id": "lic_477413459128170b",
+    "license_offline_until": "2026-12-14T21:50:26Z",
+    "license_org_id": "org_79e5d45786ba327b",
+    "license_tier": "scale-1k"
+  }
+}
